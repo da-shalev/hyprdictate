@@ -14,45 +14,22 @@
 
 // 16 kHz mono float PCM is fed in blocks of at least 100 ms; the model
 // buffers up to its own chunk size.
-constexpr size_t   MIN_FEED_SAMPLES = 1600;
+constexpr size_t MIN_FEED_SAMPLES = 1600;
 
 // Streaming models count their latency in 80 ms steps.
-constexpr int      STEP_MS = 80;
-
-static std::string status(int s) {
-    return transcribe_status_string(s);
-}
-
-static Hyprutils::CLI::CLogger logger;
-
-// Model families with a latency setting, each under its own name.
-enum class eFamily {
-    NONE,     // no latency setting (Moonshine)
-    NEMOTRON, // lookahead
-    PARAKEET, // a chunk and its lookahead (Parakeet Unified)
-    VOXTRAL,  // delay (Voxtral Realtime)
-};
-
-static eFamily family(const transcribe_model* model) {
-    const auto ACCEPTS = [model](uint32_t kind) { return transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_STREAM, kind); };
-    if (ACCEPTS(TRANSCRIBE_EXT_KIND_PARAKEET_STREAM))
-        return eFamily::NEMOTRON;
-    if (ACCEPTS(TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM))
-        return eFamily::PARAKEET;
-    if (ACCEPTS(TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM))
-        return eFamily::VOXTRAL;
-    return eFamily::NONE;
-}
+constexpr int STEP_MS = 80;
 
 // Parakeet Unified's trained (chunk, lookahead) pairs, in steps.
 constexpr std::array<std::pair<int, int>, 5> PARAKEET_PAIRS = {{{1, 1}, {2, 2}, {2, 4}, {7, 7}, {13, 13}}};
 
+static Hyprutils::CLI::CLogger               logger;
+
 CTranscriber::CTranscriber(const SOptions& options, UpdateFn onUpdate) : m_options(options), m_onUpdate(std::move(onUpdate)) {
     if (const auto RET = transcribe_init_backends_default(); RET != TRANSCRIBE_OK)
-        throw std::runtime_error(std::format("can't initialize compute backends: {}", status(RET)));
+        throw std::runtime_error(std::format("can't initialize compute backends: {}", transcribe_status_string(RET)));
 
     if (const auto RET = transcribe_open(m_options.model.c_str(), nullptr, nullptr, &m_session); RET != TRANSCRIBE_OK)
-        throw std::runtime_error(std::format("can't load model {}: {}", m_options.model, status(RET)));
+        throw std::runtime_error(std::format("can't load model {}: {}", m_options.model, transcribe_status_string(RET)));
 
     logger.log(Hyprutils::CLI::LOG_DEBUG, "loaded {} on {}", m_options.model, transcribe_model_backend(transcribe_get_model(m_session)));
 
@@ -103,8 +80,10 @@ void CTranscriber::run() {
 
         // Audio that came with a start was captured after it; with a stop,
         // before it.
-        if (active && !m_streaming && !begin())
+        if (active && !m_streaming && !begin()) {
+            audio.clear();
             continue;
+        }
         if (m_streaming && !audio.empty())
             feed(audio);
         audio.clear();
@@ -126,28 +105,27 @@ bool CTranscriber::begin() {
     transcribe_parakeet_stream_ext          nemotron;
     transcribe_parakeet_buffered_stream_ext parakeet;
     transcribe_voxtral_realtime_stream_ext  voxtral;
-    const int                               STEPS = (m_options.latency + STEP_MS / 2) / STEP_MS;
-    switch (m_options.latency < 0 ? eFamily::NONE : family(transcribe_get_model(m_session))) {
-        case eFamily::NONE: break;
-        case eFamily::NEMOTRON:
+    if (m_options.latency >= 0) {
+        const auto* MODEL   = transcribe_get_model(m_session);
+        const auto  ACCEPTS = [MODEL](uint32_t kind) { return transcribe_model_accepts_ext_kind(MODEL, TRANSCRIBE_EXT_SLOT_STREAM, kind); };
+        const int   STEPS   = (m_options.latency + STEP_MS / 2) / STEP_MS;
+
+        if (ACCEPTS(TRANSCRIBE_EXT_KIND_PARAKEET_STREAM)) {
             transcribe_parakeet_stream_ext_init(&nemotron);
             nemotron.att_context_right = STEPS;
             stream.family              = &nemotron.ext;
-            break;
-        case eFamily::PARAKEET: {
+        } else if (ACCEPTS(TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM)) {
             // The pair nearest the latency.
             const auto [CHUNK, LOOKAHEAD] = std::ranges::min(PARAKEET_PAIRS, {}, [STEPS](const auto& p) { return std::abs(p.first + p.second - STEPS); });
             transcribe_parakeet_buffered_stream_ext_init(&parakeet);
             parakeet.chunk_ms = CHUNK * STEP_MS;
             parakeet.right_ms = LOOKAHEAD * STEP_MS;
             stream.family     = &parakeet.ext;
-            break;
-        }
-        case eFamily::VOXTRAL:
+        } else if (ACCEPTS(TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM)) {
             transcribe_voxtral_realtime_stream_ext_init(&voxtral);
             voxtral.num_delay_tokens = STEPS;
             stream.family            = &voxtral.ext;
-            break;
+        }
     }
 
     if (const auto RET = transcribe_stream_begin(m_session, &run, &stream); RET != TRANSCRIBE_OK) {
@@ -157,7 +135,7 @@ bool CTranscriber::begin() {
             std::scoped_lock lock(m_lock);
             m_active = false;
         }
-        publish(true, std::format("can't start the stream: {}", status(RET)));
+        publish(true, std::format("can't start the stream: {}", transcribe_status_string(RET)));
         return false;
     }
 
@@ -175,7 +153,7 @@ void CTranscriber::feed(std::vector<float>& audio) {
             std::scoped_lock lock(m_lock);
             m_active = false;
         }
-        finish(std::format("transcription failed: {}", status(RET)));
+        finish(std::format("transcription failed: {}", transcribe_status_string(RET)));
     } else if (update.committed_changed || update.tentative_changed)
         publish(false);
 }
@@ -185,7 +163,7 @@ void CTranscriber::finish(std::string error) {
         transcribe_stream_update update;
         transcribe_stream_update_init(&update);
         if (const auto RET = transcribe_stream_finalize(m_session, &update); RET != TRANSCRIBE_OK)
-            error = std::format("transcription failed: {}", status(RET));
+            error = std::format("transcription failed: {}", transcribe_status_string(RET));
     }
 
     publish(true, std::move(error));

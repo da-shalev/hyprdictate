@@ -23,10 +23,9 @@ class CAudio {
     bool    start();
     void    stop();
 
-    // PipeWire's process callback.
-    static void onProcess(void* data);
-
   private:
+    static void     onProcess(void* data);
+
     SamplesFn       m_onSamples;
     pw_thread_loop* m_loop   = nullptr;
     pw_stream*      m_stream = nullptr;

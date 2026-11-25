@@ -31,9 +31,7 @@ class CInputMethod {
     // Starts a dictation at the cursor.
     void begin();
     // Commits text the model won't revise; shows the rest as the preedit.
-    void update(const std::string& committed, const std::string& tentative);
-    // Ends the dictation.
-    void end();
+    void update(const std::string& committed, const std::string& tentative, bool final);
 
   private:
     struct SState {
@@ -62,4 +60,8 @@ class CInputMethod {
     // around the cursor.
     std::string m_before;
     std::string m_after;
+    std::string m_pendingCommit;
+    bool        m_dictating  = false;
+    bool        m_committed  = false;
+    bool        m_hasPreedit = false;
 };

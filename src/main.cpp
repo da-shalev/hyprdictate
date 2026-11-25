@@ -14,12 +14,12 @@
 
 #include <any>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <optional>
 #include <print>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 using namespace Hyprutils;
@@ -41,9 +41,8 @@ static Hyprutils::CLI::CLogger logger;
 // The daemon's settings, from the file given with --config or else
 // hyprdictate.conf where the Hypr tools keep theirs ($XDG_CONFIG_HOME/hypr/,
 // ~/.config/hypr/, $XDG_CONFIG_DIRS/hypr/, /etc/xdg/hypr/).
-static CTranscriber::SOptions loadConfig(std::optional<std::string> path) {
-    if (!path)
-        path = Path::findConfig("hyprdictate").first;
+static CTranscriber::SOptions loadConfig(std::optional<std::string_view> arg) {
+    auto path = arg ? std::optional<std::string>{*arg} : Path::findConfig("hyprdictate").first;
     if (!path)
         // As hypridle words it (src/main.cpp).
         throw std::runtime_error("No hyprdictate.conf file found in:\n"
@@ -126,7 +125,8 @@ class CDaemon {
     // Runs fn on the loop whenever fd is readable. The loop owns what it's
     // given, so it gets a duplicate of a descriptor its library keeps.
     void watch(int fd, std::function<void()> fn) {
-        auto source = m_loop->addFD(OS::CFileDescriptor{dup(fd)}, EventLoop::eEventMask::READABLE, [fn = std::move(fn)](EventLoop::IFDSource&, EventLoop::FdEventMask) { fn(); });
+        auto source = m_loop->addFD(OS::CFileDescriptor{fcntl(fd, F_DUPFD_CLOEXEC, 0)}, EventLoop::eEventMask::READABLE,
+                                    [fn = std::move(fn)](EventLoop::IFDSource&, EventLoop::FdEventMask) { fn(); });
         if (!source)
             throw std::runtime_error(source.error());
         m_sources.emplace_back(*source);
@@ -145,12 +145,15 @@ class CDaemon {
     }
 
     void setDictating(bool on) {
-        if (on && !m_dictating) {
+        if (on == m_dictating)
+            return;
+
+        if (on) {
+            if (!m_audio.start())
+                return;
             m_inputMethod.begin();
             m_transcriber.setActive(true);
-            on = m_audio.start();
-        }
-        if (!on) {
+        } else {
             m_audio.stop();
             // The last words arrive with the final update.
             m_transcriber.setActive(false);
@@ -159,12 +162,8 @@ class CDaemon {
     }
 
     void onUpdate(const CTranscriber::SUpdate& update) {
-        m_inputMethod.update(update.committed, update.final ? "" : update.tentative);
-        if (!update.final)
-            return;
-
-        m_inputMethod.end();
-        if (!update.error.empty()) {
+        m_inputMethod.update(update.committed, update.tentative, update.final);
+        if (update.final && !update.error.empty()) {
             logger.log(Hyprutils::CLI::LOG_ERR, "{}", update.error);
             setDictating(false);
         }
@@ -249,8 +248,7 @@ int main(int argc, char** argv) {
         if (parser.getBool("toggle").value_or(false))
             return sendToggle();
 
-        const auto CONFIG = parser.getString("config");
-        CDaemon{loadConfig(CONFIG ? std::optional<std::string>{*CONFIG} : std::nullopt)}.run();
+        CDaemon{loadConfig(parser.getString("config"))}.run();
     } catch (const std::exception& e) {
         logger.log(Hyprutils::CLI::LOG_CRIT, "{}", e.what());
         return 1;

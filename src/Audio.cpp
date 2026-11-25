@@ -7,23 +7,21 @@
 
 #include <stdexcept>
 
-constexpr uint32_t            SAMPLE_RATE = 16000;
-
-static const pw_stream_events STREAM_EVENTS = {
-    .version = PW_VERSION_STREAM_EVENTS,
-    .process = &CAudio::onProcess,
-};
-
-static pw_thread_loop* newLoop() {
-    pw_init(nullptr, nullptr);
-    return pw_thread_loop_new("hyprdictate-audio", nullptr);
-}
+constexpr uint32_t             SAMPLE_RATE = 16000;
 
 static Hyprutils::CLI::CLogger logger;
 
-CAudio::CAudio(SamplesFn onSamples) : m_onSamples(std::move(onSamples)), m_loop(newLoop()) {
-    if (!m_loop || pw_thread_loop_start(m_loop) < 0)
+CAudio::CAudio(SamplesFn onSamples) :
+    m_onSamples(std::move(onSamples)), m_loop([] {
+        pw_init(nullptr, nullptr);
+        return pw_thread_loop_new("hyprdictate-audio", nullptr);
+    }()) {
+    if (!m_loop || pw_thread_loop_start(m_loop) < 0) {
+        if (m_loop)
+            pw_thread_loop_destroy(m_loop);
+        pw_deinit();
         throw std::runtime_error("can't start the PipeWire loop");
+    }
 }
 
 CAudio::~CAudio() {
@@ -34,6 +32,16 @@ CAudio::~CAudio() {
 }
 
 bool CAudio::start() {
+    static const pw_stream_events STREAM_EVENTS = {
+        .version = PW_VERSION_STREAM_EVENTS,
+        .state_changed =
+            [](void*, pw_stream_state, pw_stream_state state, const char* error) {
+                if (state == PW_STREAM_STATE_ERROR)
+                    logger.log(Hyprutils::CLI::LOG_ERR, "PipeWire stream error: {}", error ? error : "unknown");
+            },
+        .process = &CAudio::onProcess,
+    };
+
     pw_thread_loop_lock(m_loop);
 
     if (m_stream) {
@@ -75,17 +83,14 @@ void CAudio::stop() {
 }
 
 void CAudio::onProcess(void* data) {
-    auto*      self = static_cast<CAudio*>(data);
+    auto* self = static_cast<CAudio*>(data);
 
-    pw_buffer* b = pw_stream_dequeue_buffer(self->m_stream);
-    if (!b)
-        return;
-
-    const spa_data& DATA = b->buffer->datas[0];
-    if (DATA.data && DATA.chunk) {
-        const auto* samples = reinterpret_cast<const float*>(static_cast<const uint8_t*>(DATA.data) + DATA.chunk->offset);
-        self->m_onSamples(samples, DATA.chunk->size / sizeof(float));
+    while (auto* b = pw_stream_dequeue_buffer(self->m_stream)) {
+        const spa_data& DATA = b->buffer->datas[0];
+        if (DATA.data && DATA.chunk && DATA.chunk->size >= sizeof(float) && !(DATA.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+            const auto* samples = reinterpret_cast<const float*>(static_cast<const uint8_t*>(DATA.data) + DATA.chunk->offset);
+            self->m_onSamples(samples, DATA.chunk->size / sizeof(float));
+        }
+        pw_stream_queue_buffer(self->m_stream, b);
     }
-
-    pw_stream_queue_buffer(self->m_stream, b);
 }

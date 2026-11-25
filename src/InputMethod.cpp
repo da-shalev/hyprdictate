@@ -42,9 +42,16 @@ CInputMethod::CInputMethod() : m_display(wl_display_connect(nullptr)) {
     m_method->setDone([this](CCZwpInputMethodV2*) {
         // commit() carries the number of done events so far.
         ++m_serial;
-        m_current = m_pending;
+        const bool WAS_ACTIVE = m_current.active;
+        m_current             = m_pending;
         // Surrounding text resets after each done; the field resends it.
         m_pending.surrounding.clear();
+        m_pending.cursor = 0;
+
+        if (!m_current.active)
+            m_hasPreedit = false;
+        else if (!WAS_ACTIVE && m_dictating && !m_pendingCommit.empty())
+            send(std::exchange(m_pendingCommit, {}), {});
     });
     m_method->setUnavailable([this](CCZwpInputMethodV2*) { m_unavailable = true; });
 
@@ -91,25 +98,48 @@ void CInputMethod::begin() {
 
     m_before = CURSOR > 0 && CURSOR <= TEXT.size() && !std::isspace(static_cast<unsigned char>(TEXT[CURSOR - 1])) ? " " : "";
     m_after  = CURSOR < TEXT.size() && LETTER(TEXT[CURSOR]) ? " " : "";
+    m_pendingCommit.clear();
+    m_dictating = true;
+    m_committed = false;
 }
 
-void CInputMethod::update(const std::string& committed, const std::string& tentative) {
-    send(committed.empty() ? "" : std::exchange(m_before, {}) + committed, tentative);
-}
+void CInputMethod::update(const std::string& committed, const std::string& tentative, bool final) {
+    if (!committed.empty()) {
+        m_pendingCommit += std::exchange(m_before, {}) + committed;
+        m_committed = true;
+    }
+    if (final) {
+        if (m_committed)
+            m_pendingCommit += std::exchange(m_after, {});
+        m_dictating = false;
+    }
 
-void CInputMethod::end() {
-    // m_before still set means nothing was committed.
-    send(m_before.empty() ? m_after : "", "");
+    static const std::string EMPTY;
+    const std::string&       PREEDIT = final ? EMPTY : tentative;
+    if (m_pendingCommit.empty() && PREEDIT.empty() && !m_hasPreedit)
+        return;
+
+    // Sync with the compositor so any in-flight `done` updates m_serial before
+    // commit(): the compositor silently drops commits with a stale serial.
+    if (wl_display_roundtrip(m_display) < 0)
+        return;
+
+    if (m_current.active)
+        send(std::exchange(m_pendingCommit, {}), PREEDIT);
+    if (final)
+        m_pendingCommit.clear();
 }
 
 void CInputMethod::send(const std::string& commit, const std::string& preedit) {
-    if (!m_current.active)
+    if (commit.empty() && preedit.empty() && !m_hasPreedit)
         return;
 
     if (!commit.empty())
         m_method->sendCommitString(commit.c_str());
-    // Each commit replaces the preedit; an empty one clears it.
-    const int CURSOR = static_cast<int>(preedit.size());
-    m_method->sendSetPreeditString(preedit.c_str(), CURSOR, CURSOR);
+    if (!preedit.empty() || m_hasPreedit) {
+        const int CURSOR = static_cast<int>(preedit.size());
+        m_method->sendSetPreeditString(preedit.c_str(), CURSOR, CURSOR);
+        m_hasPreedit = !preedit.empty();
+    }
     m_method->sendCommit(m_serial);
 }

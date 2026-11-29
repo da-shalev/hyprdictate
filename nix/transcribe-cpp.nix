@@ -3,6 +3,7 @@
 {
   lib,
   stdenv,
+  pkgsBuildBuild,
   callPackage,
   cmake,
   ninja,
@@ -19,6 +20,10 @@ stdenv.mkDerivation {
   pname = "transcribe-cpp";
   version = lib.removePrefix "v" source.version;
   inherit (source) src;
+
+  # ggml-vulkan compiles a host-side shader generator (vulkan-shaders-gen) during
+  # cross-compilation, which needs the native build-host C++ compiler.
+  depsBuildBuild = [ pkgsBuildBuild.stdenv.cc ];
 
   nativeBuildInputs = [
     cmake
